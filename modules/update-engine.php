@@ -216,11 +216,24 @@ function zs_fleet_ue_validate_shape( $m ) {
 	if ( (int) $m['manifest_version'] !== 1 ) {
 		return 'unsupported manifest_version';
 	}
-	if ( ! in_array( $m['mode'], array( 'shadow', 'apply', 'rollback', 'onboard' ), true ) ) {
+	if ( ! in_array( $m['mode'], array( 'shadow', 'apply', 'rollback', 'onboard', 'backup' ), true ) ) {
 		return 'invalid mode';
 	}
 	if ( ! is_array( $m['updates'] ) ) {
 		return 'updates not a list';
+	}
+
+	// ── BACKUP: operator-requested on-demand encrypted backup (db or full).
+	// Validated in isolation so it never touches plugins/themes.
+	if ( $m['mode'] === 'backup' ) {
+		if ( count( $m['updates'] ) !== 0 ) {
+			return 'backup: updates must be empty';
+		}
+		$scope = isset( $m['backup_scope'] ) ? $m['backup_scope'] : 'db';
+		if ( ! in_array( $scope, array( 'db', 'full' ), true ) ) {
+			return 'backup: invalid backup_scope';
+		}
+		return '';
 	}
 
 	// ── ONBOARD: a FIXED-VERB ritual, validated in isolation and RETURNED here so it
@@ -250,6 +263,11 @@ function zs_fleet_ue_validate_shape( $m ) {
 			}
 		}
 		return '';
+	}
+
+	// Optional pre-update backup gate flag must be strictly boolean when present.
+	if ( array_key_exists( 'backup_first', $m ) && ! is_bool( $m['backup_first'] ) ) {
+		return 'backup_first must be a boolean';
 	}
 
 	// A rollback item is minimal — { type, slug } only; the engine restores the
@@ -373,7 +391,7 @@ function zs_fleet_ue_verify_evidence( $to, $ver_after, $active_before, $active_a
  * cache. Only shadow runs and items that never reached the upgrader are exempt.
  */
 function zs_fleet_ue_run_touched_files( $mode, $results ) {
-	if ( $mode === 'shadow' ) {
+	if ( $mode === 'shadow' || $mode === 'backup' ) {
 		return false;
 	}
 	foreach ( $results as $r ) {
@@ -2472,9 +2490,92 @@ function zs_fleet_ue_onboard_revert( $slug, $pf ) {
  * Assumes the caller has already verified signature, expiry, site, nonce.
  */
 function zs_fleet_ue_run( $manifest ) {
-	$mode    = $manifest['mode'];
-	$nonce   = isset( $manifest['nonce'] ) ? (string) $manifest['nonce'] : '';
-	$results = array();
+	$mode             = $manifest['mode'];
+	$nonce            = isset( $manifest['nonce'] ) ? (string) $manifest['nonce'] : '';
+	$results          = array();
+	$pre_backup       = null;
+	$backup_result    = null;
+
+	// Mode: backup — execute encrypted backup only, never touch site files or caches.
+	if ( $mode === 'backup' ) {
+		$scope = isset( $manifest['backup_scope'] ) ? (string) $manifest['backup_scope'] : 'db';
+		if ( ! function_exists( 'zs_fleet_bk_run' ) ) {
+			$bk = new WP_Error( 'bk_unavailable', 'backup module not loaded' );
+		} else {
+			$bk = zs_fleet_bk_run( $scope, 'on-demand' );
+		}
+		if ( is_wp_error( $bk ) ) {
+			$results[] = array(
+				'type'    => 'backup',
+				'slug'    => $scope,
+				'outcome' => 'error',
+				'message' => $bk->get_error_message(),
+			);
+		} else {
+			$backup_result = $bk;
+			$results[]     = array(
+				'type'        => 'backup',
+				'slug'        => $scope,
+				'outcome'     => 'applied',
+				'snapshot_id' => $bk['snapshot_id'],
+				'bytes'       => $bk['bytes'],
+				'message'     => 'backup verified (' . $bk['snapshot_id'] . ')',
+			);
+		}
+		return array(
+			'site'            => wp_parse_url( home_url(), PHP_URL_HOST ),
+			'engine_version'  => defined( 'ZS_FLEET_VERSION' ) ? ZS_FLEET_VERSION : 'unknown',
+			'manifest_nonce'  => $nonce,
+			'ran_at'          => gmdate( 'c' ),
+			'mode'            => $mode,
+			'site_http'       => null,
+			'site_http_time'  => null,
+			'site_http_clean' => null,
+			'cache_purged'    => null,
+			'backup'          => $backup_result,
+			'results'         => $results,
+			'deps'            => zs_fleet_ue_deps(),
+		);
+	}
+
+	// Pre-update DB backup gate: when `backup_first: true` is signed on an `apply`
+	// manifest, dump, encrypt, upload, and Worker-verify a DB snapshot BEFORE touching
+	// any plugin/theme. If the backup fails for any reason, ABORT the apply completely.
+	if ( $mode === 'apply' && isset( $manifest['backup_first'] ) && $manifest['backup_first'] === true ) {
+		if ( ! function_exists( 'zs_fleet_bk_run' ) ) {
+			$bk = new WP_Error( 'bk_unavailable', 'backup module not loaded' );
+		} else {
+			$bk = zs_fleet_bk_run( 'db', 'pre-update' );
+		}
+		if ( is_wp_error( $bk ) ) {
+			$err_msg = 'pre-update DB backup failed (apply aborted): ' . $bk->get_error_message();
+			foreach ( $manifest['updates'] as $update ) {
+				$results[] = array(
+					'type'               => isset( $update['type'] ) ? $update['type'] : 'plugin',
+					'slug'               => isset( $update['slug'] ) ? $update['slug'] : '',
+					'outcome'            => 'error',
+					'backup_gate_failed' => true,
+					'message'            => $err_msg,
+				);
+			}
+			return array(
+				'site'              => wp_parse_url( home_url(), PHP_URL_HOST ),
+				'engine_version'    => defined( 'ZS_FLEET_VERSION' ) ? ZS_FLEET_VERSION : 'unknown',
+				'manifest_nonce'    => $nonce,
+				'ran_at'            => gmdate( 'c' ),
+				'mode'              => $mode,
+				'site_http'         => null,
+				'site_http_time'    => null,
+				'site_http_clean'   => null,
+				'cache_purged'      => null,
+				'pre_update_backup' => array( 'ok' => false, 'error' => $bk->get_error_message() ),
+				'results'           => $results,
+				'deps'              => zs_fleet_ue_deps(),
+			);
+		}
+		$pre_backup = $bk;
+	}
+
 	foreach ( $manifest['updates'] as $update ) {
 		if ( $mode === 'onboard' ) {
 			// Fixed-verb ritual — no type/slug branching. Thread the nonce so the
@@ -2506,7 +2607,7 @@ function zs_fleet_ue_run( $manifest ) {
 		zs_fleet_ue_breadcrumb( '(run)', 'site_clean_unhealthy', array() );
 		error_log( '[zs-fleet] CRITICAL site_clean_unhealthy after run at ' . home_url() . ' (HTTP ' . (int) $clean['code'] . ')' );
 	}
-	return array(
+	$report = array(
 		'site'            => wp_parse_url( home_url(), PHP_URL_HOST ),
 		'engine_version'  => defined( 'ZS_FLEET_VERSION' ) ? ZS_FLEET_VERSION : 'unknown',
 		'manifest_nonce'  => isset( $manifest['nonce'] ) ? $manifest['nonce'] : '',
@@ -2519,6 +2620,10 @@ function zs_fleet_ue_run( $manifest ) {
 		'results'         => $results,
 		'deps'            => zs_fleet_ue_deps(),                      // floors AFTER this run; report only, no gate.
 	);
+	if ( $pre_backup !== null ) {
+		$report['pre_update_backup'] = $pre_backup;
+	}
+	return $report;
 }
 
 /**
@@ -2564,8 +2669,8 @@ function zs_fleet_ue_process_envelope( $envelope ) {
 		return new WP_Error( 'expired', 'manifest expired' );
 	}
 	// Replay guard: refuse a consumed nonce on state-mutating modes (apply +
-	// rollback + onboard); shadow is idempotent and exempt.
-	$mutating = in_array( $manifest['mode'], array( 'apply', 'rollback', 'onboard' ), true );
+	// rollback + onboard + backup); shadow is idempotent and exempt.
+	$mutating = in_array( $manifest['mode'], array( 'apply', 'rollback', 'onboard', 'backup' ), true );
 	if ( $mutating && zs_fleet_ue_nonce_consumed( $manifest['nonce'] ) ) {
 		return new WP_Error( 'replay', 'nonce already consumed' );
 	}
@@ -2844,6 +2949,9 @@ function zs_fleet_ue_detect() {
 		'stash'          => zs_fleet_ue_stash_summary(),
 		// Inter-plugin version floors (wpml-dependencies.json) — see zs_fleet_ue_deps_check().
 		'deps'           => zs_fleet_ue_deps(),
+		'backup'         => array(
+			'configured' => function_exists( 'zs_fleet_bk_configured' ) ? zs_fleet_bk_configured() : false,
+		),
 	);
 }
 
