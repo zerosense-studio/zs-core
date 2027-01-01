@@ -41,6 +41,8 @@ jobs:
           php tests/test-no-admin-mods.php
           php tests/test-run-lock.php
           php tests/test-page-cache.php
+          php tests/test-backup-age.php
+          php tests/test-backup-engine.php
 
       - name: Build release zip
         run: |
